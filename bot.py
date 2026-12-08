@@ -1,248 +1,245 @@
-
-import os
 import asyncio
 import logging
-from datetime import datetime
-from zoneinfo import ZoneInfo
+import os
+from datetime import datetime, timedelta, timezone
 
 import httpx
-from dotenv import load_dotenv
 from telegram import Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-load_dotenv()
+# FadeHost environment variables:
+# TELEGRAM_BOT_TOKEN, TWELVE_DATA_API_KEY
+# Optional: TELEGRAM_CHAT_ID (defaults to the chat ID obtained in this setup)
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "6608171895"))
 
-logging.basicConfig(
-    format='%(asctime)s | %(levelname)s | %(name)s | %(message)s',
-    level=logging.INFO,
-)
-
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-API_KEY = os.getenv("TWELVE_DATA_API_KEY")
-
-# Only this Telegram group is allowed to use the bot.
-# You can override this in FadeHost Environment Variables if needed.
-ALLOWED_GROUP_ID = int(os.getenv("ALLOWED_GROUP_ID", "-1004383626747"))
-
-PAIRS = {
-    "gold": ("XAU/USD", "🥇 GOLD", 2),
-    "btc": ("BTC/USD", "₿ BITCOIN", 2),
-    "eurusd": ("EUR/USD", "💶 EUR/USD", 5),
-    "gbpusd": ("GBP/USD", "💷 GBP/USD", 5),
+TD_URL = "https://api.twelvedata.com/time_series"
+SCAN_SECONDS = 20 * 60  # 20 minutes; 9 calls/scan ~= 648 calls/day
+SYMBOLS = {
+    "XAU/USD": "XAUUSD",
+    "EUR/USD": "EURUSD",
+    "GBP/USD": "GBPUSD",
+}
+INTERVALS = {
+    "1h": ("1H", timedelta(hours=1)),
+    "4h": ("4H", timedelta(hours=4)),
+    "1day": ("D", timedelta(days=1)),
 }
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+log = logging.getLogger("crt-sweep")
 
-def is_allowed_group(update: Update) -> bool:
-    """Return True only for the configured Telegram group/supergroup."""
-    chat = update.effective_chat
-    return (
-        chat is not None
-        and chat.type in ("group", "supergroup")
-        and chat.id == ALLOWED_GROUP_ID
-    )
-
-
-
-def current_time():
-    return datetime.now(
-        ZoneInfo("Asia/Kolkata")
-    ).strftime("%d %b %Y | %I:%M:%S %p IST")
+# Dedupe keys survive for the life of this process.
+sent_sweeps = set()
+sent_confirmations = set()
 
 
-async def fetch_price(symbol):
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(
-            "https://api.twelvedata.com/price",
-            params={
-                "symbol": symbol,
-                "apikey": API_KEY,
-            },
-        )
-
-        response.raise_for_status()
-        data = response.json()
-
-        if "price" not in data:
-            raise ValueError(
-                data.get("message", "Price unavailable")
-            )
-
-        return float(data["price"])
+def parse_time(value):
+    # Twelve Data timestamps are requested in UTC and normally arrive as YYYY-MM-DD HH:MM:SS.
+    dt = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    return dt.replace(tzinfo=timezone.utc)
 
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    if not is_allowed_group(update):
-        return
-
-    message = (
-        "🤖 LEO PRICE BOT\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "📊 MARKET PRICE COMMANDS\n\n"
-        "🥇 /gold - Gold (XAUUSD)\n"
-        "₿ /btc - Bitcoin (BTCUSD)\n"
-        "💶 /eurusd - EUR/USD\n"
-        "💷 /gbpusd - GBP/USD\n"
-        "📈 /all - All Market Prices\n\n"
-        "⚡ Latest Available Market Quotes"
-    )
-
-    await update.message.reply_text(message)
+def fmt_price(value):
+    value = float(value)
+    return f"{value:.3f}" if value >= 100 else f"{value:.5f}"
 
 
-async def price_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    if not is_allowed_group(update):
-        return
-
-    command = (
-        update.message.text
-        .split()[0]
-        .split("@")[0]
-        .replace("/", "")
-        .lower()
-    )
-
-    symbol, label, digits = PAIRS[command]
-
+async def send_alert(app, text):
     try:
-        price = await fetch_price(symbol)
-
-        message = (
-            "📊 LEO MARKET UPDATE\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"{label}\n\n"
-            f"💰 Price: {price:,.{digits}f}\n\n"
-            f"🕒 Checked: {current_time()}\n"
-            "━━━━━━━━━━━━━━━━━━"
-        )
-
-        await update.message.reply_text(message)
-
-    except Exception as error:
-        print(f"PRICE ERROR [{symbol}]: {type(error).__name__}: {error}")
-
-        await update.message.reply_text(
-            f"❌ {symbol} price unavailable.\n"
-            "Please try again later."
-        )
+        await app.bot.send_message(chat_id=CHAT_ID, text=text)
+    except Exception:
+        log.exception("Telegram send failed")
 
 
-async def all_prices(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    if not is_allowed_group(update):
-        return
-
-    results = await asyncio.gather(
-        *(
-            fetch_price(symbol)
-            for symbol, _, _ in PAIRS.values()
-        ),
-        return_exceptions=True
-    )
-
-    lines = [
-        "📊 LEO MARKET PRICES",
-        "━━━━━━━━━━━━━━━━━━",
-        ""
+async def fetch_candles(client, symbol, interval):
+    params = {
+        "symbol": symbol,
+        "interval": interval,
+        "outputsize": 5,
+        "timezone": "UTC",
+        "apikey": API_KEY,
+    }
+    response = await client.get(TD_URL, params=params, timeout=25)
+    response.raise_for_status()
+    payload = response.json()
+    if "values" not in payload:
+        raise RuntimeError(f"Twelve Data response: {payload.get('message', payload)}")
+    candles = payload["values"]
+    # API returns newest first; keep normalized floats and UTC timestamps.
+    return [
+        {
+            "datetime": parse_time(row["datetime"]),
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+        }
+        for row in candles
     ]
 
-    for (_, (symbol, label, digits)), result in zip(
-        PAIRS.items(), results
-    ):
-        if isinstance(result, BaseException):
-            lines.append(f"{label}: Unavailable")
-        else:
-            lines.append(
-                f"{label}: {result:,.{digits}f}"
+
+async def scan_one(app, client, api_symbol, display_symbol, interval, tf_label, duration):
+    candles = await fetch_candles(client, api_symbol, interval)
+    if len(candles) < 3:
+        return
+
+    now = datetime.now(timezone.utc)
+    newest = candles[0]
+    newest_is_live = newest["datetime"] + duration > now
+
+    # If the newest bar is currently forming, it is compared to the prior completed bar.
+    if newest_is_live:
+        live, reference = candles[0], candles[1]
+        candle_id = live["datetime"].isoformat()
+        if live["high"] > reference["high"]:
+            key = (display_symbol, tf_label, candle_id, "HIGH")
+            if key not in sent_sweeps:
+                sent_sweeps.add(key)
+                await send_alert(
+                    app,
+                    "🔔 CRT POTENTIAL — HIGH SWEEP\n"
+                    f"Symbol: {display_symbol}\nTF: {tf_label}\n"
+                    f"Previous high: {fmt_price(reference['high'])}\n"
+                    f"Sweep high: {fmt_price(live['high'])}\n"
+                    f"Price returned/last close: {fmt_price(live['close'])}\n"
+                    "Wait for candle close back inside the prior range; not a trade signal."
+                )
+        if live["low"] < reference["low"]:
+            key = (display_symbol, tf_label, candle_id, "LOW")
+            if key not in sent_sweeps:
+                sent_sweeps.add(key)
+                await send_alert(
+                    app,
+                    "🔔 CRT POTENTIAL — LOW SWEEP\n"
+                    f"Symbol: {display_symbol}\nTF: {tf_label}\n"
+                    f"Previous low: {fmt_price(reference['low'])}\n"
+                    f"Sweep low: {fmt_price(live['low'])}\n"
+                    f"Price returned/last close: {fmt_price(live['close'])}\n"
+                    "Wait for candle close back inside the prior range; not a trade signal."
+                )
+
+        # Most recently completed candle is candles[1], compared with candles[2].
+        closed, prior = candles[1], candles[2]
+    else:
+        # Market/API may not expose a live bar while closed; newest is then completed.
+        closed, prior = candles[0], candles[1]
+
+    closed_id = closed["datetime"].isoformat()
+    # Confirm only if a completed candle swept and closed back inside the reference range.
+    bearish = closed["high"] > prior["high"] and closed["close"] < prior["high"]
+    bullish = closed["low"] < prior["low"] and closed["close"] > prior["low"]
+
+    if bearish:
+        key = (display_symbol, tf_label, closed_id, "BEAR")
+        if key not in sent_confirmations:
+            sent_confirmations.add(key)
+            await send_alert(
+                app,
+                "✅ CRT SWEEP CLOSE CONFIRMATION — BEARISH\n"
+                f"Symbol: {display_symbol}\nTF: {tf_label}\n"
+                f"Swept prior high: {fmt_price(prior['high'])}\n"
+                f"Candle close: {fmt_price(closed['close'])}\n"
+                f"Candle time (UTC): {closed['datetime'].strftime('%Y-%m-%d %H:%M')}\n"
+                "Confirmation is informational; verify your own CRT rules."
+            )
+    if bullish:
+        key = (display_symbol, tf_label, closed_id, "BULL")
+        if key not in sent_confirmations:
+            sent_confirmations.add(key)
+            await send_alert(
+                app,
+                "✅ CRT SWEEP CLOSE CONFIRMATION — BULLISH\n"
+                f"Symbol: {display_symbol}\nTF: {tf_label}\n"
+                f"Swept prior low: {fmt_price(prior['low'])}\n"
+                f"Candle close: {fmt_price(closed['close'])}\n"
+                f"Candle time (UTC): {closed['datetime'].strftime('%Y-%m-%d %H:%M')}\n"
+                "Confirmation is informational; verify your own CRT rules."
             )
 
-    lines.extend([
-        "",
-        f"🕒 Checked: {current_time()}",
-        "━━━━━━━━━━━━━━━━━━",
-        "⚡ Latest Available Market Quotes"
-    ])
 
+async def scanner_loop(app):
+    log.info("CRT scanner loop started")
+    async with httpx.AsyncClient() as client:
+        while True:
+            try:
+                for api_symbol, display_symbol in SYMBOLS.items():
+                    for interval, (tf_label, duration) in INTERVALS.items():
+                        try:
+                            await scan_one(
+                                app, client, api_symbol, display_symbol,
+                                interval, tf_label, duration
+                            )
+                        except Exception as exc:
+                            log.warning("%s %s scan failed: %s", display_symbol, tf_label, exc)
+                        # Gentle pacing to avoid burst requests.
+                        await asyncio.sleep(1.2)
+            except Exception:
+                log.exception("Scanner iteration failed")
+            await asyncio.sleep(SCAN_SECONDS)
+
+
+scanner_task = None
+
+
+async def post_init(app):
+    global scanner_task
+    await send_alert(
+        app,
+        "🟢 LEO CRT scanner online\n"
+        "Markets: XAUUSD, EURUSD, GBPUSD\n"
+        "Timeframes: 1H, 4H, Daily\n"
+        "Scan cycle: 20 minutes"
+    )
+    scanner_task = asyncio.create_task(scanner_loop(app))
+
+
+async def post_shutdown(app):
+    global scanner_task
+    if scanner_task:
+        scanner_task.cancel()
+        try:
+            await scanner_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "\n".join(lines)
+        "LEO CRT scanner is configured for XAUUSD, EURUSD and GBPUSD "
+        "(1H/4H/D). Alerts are sent to the configured chat."
     )
 
 
-
-async def startup_check(app):
-    me = await app.bot.get_me()
-    print(f"TELEGRAM CONNECTED AS: @{me.username} (id={me.id})")
-    print(f"ALLOWED GROUP ID: {ALLOWED_GROUP_ID}")
-
-
-async def debug_incoming_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    message = update.effective_message
-    if chat and message:
-        print(
-            f"INCOMING UPDATE: chat_id={chat.id}, "
-            f"chat_type={chat.type}, text={message.text!r}, "
-            f"allowed={is_allowed_group(update)}"
-        )
-
-
-async def log_error(update: object, context: ContextTypes.DEFAULT_TYPE):
-    print(f"TELEGRAM ERROR: {context.error!r}")
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Scanner configuration:\n"
+        "• XAUUSD / EURUSD / GBPUSD\n"
+        "• 1H / 4H / Daily\n"
+        "• 20-minute polling cycle\n"
+        "• Potential sweep + close-back-inside confirmation"
+    )
 
 
 def main():
-    if not TOKEN:
+    if not TOKEN or not API_KEY:
         raise RuntimeError(
-            "Telegram token missing in .env"
+            "Missing TELEGRAM_BOT_TOKEN or TWELVE_DATA_API_KEY environment variable."
         )
-
-    if not API_KEY:
-        raise RuntimeError(
-            "Twelve Data API key missing in .env"
-        )
-
     app = (
-        ApplicationBuilder()
+        Application.builder()
         .token(TOKEN)
-        .post_init(startup_check)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
-
-    app.add_handler(
-        CommandHandler("start", start)
-    )
-
-    for command in PAIRS:
-        app.add_handler(
-            CommandHandler(command, price_command)
-        )
-
-    app.add_handler(
-        CommandHandler("all", all_prices)
-    )
-
-    # Diagnostic logger: confirms whether Telegram is delivering group commands.
-    app.add_handler(
-        MessageHandler(filters.COMMAND, debug_incoming_command),
-        group=1,
-    )
-    app.add_error_handler(log_error)
-
-    print("Leo Price Bot is starting...")
-    app.run_polling()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
