@@ -7,179 +7,114 @@ import httpx
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-# FadeHost environment variables:
-# TELEGRAM_BOT_TOKEN, TWELVE_DATA_API_KEY
-# Optional: TELEGRAM_CHAT_ID (defaults to the chat ID obtained in this setup)
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "6608171895"))
-
 TD_URL = "https://api.twelvedata.com/time_series"
-SCAN_SECONDS = 20 * 60  # 20 minutes; 9 calls/scan ~= 648 calls/day
-SYMBOLS = {
-    "XAU/USD": "XAUUSD",
-    "EUR/USD": "EURUSD",
-    "GBP/USD": "GBPUSD",
-}
+SCAN_SECONDS = 20 * 60
+
+SYMBOLS = {"XAU/USD": "XAUUSD", "EUR/USD": "EURUSD", "GBP/USD": "GBPUSD"}
 INTERVALS = {
     "1h": ("1H", timedelta(hours=1)),
     "4h": ("4H", timedelta(hours=4)),
     "1day": ("D", timedelta(days=1)),
 }
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
-log = logging.getLogger("crt-sweep")
-
-# Dedupe keys survive for the life of this process.
-sent_sweeps = set()
-sent_confirmations = set()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("leo-crt")
+seen = set()
 
 
 def parse_time(value):
-    # Twelve Data timestamps are requested in UTC and normally arrive as YYYY-MM-DD HH:MM:SS.
-    dt = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
-    return dt.replace(tzinfo=timezone.utc)
+    return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
 
 
-def fmt_price(value):
-    value = float(value)
-    return f"{value:.3f}" if value >= 100 else f"{value:.5f}"
+async def send(app, symbol, tf, headline, note=None):
+    text = f"🔔 LEO CRT SCANNER\n\n{headline}\n\nSymbol: {symbol}\nTimeframe: {tf}"
+    if note:
+        text += f"\n\n{note}"
+    await app.bot.send_message(chat_id=CHAT_ID, text=text)
 
 
-async def send_alert(app, text):
-    try:
-        await app.bot.send_message(chat_id=CHAT_ID, text=text)
-    except Exception:
-        log.exception("Telegram send failed")
+async def once(app, key, symbol, tf, headline, note=None):
+    if key in seen:
+        return
+    seen.add(key)
+    await send(app, symbol, tf, headline, note)
 
 
-async def fetch_candles(client, symbol, interval):
+async def fetch(client, symbol, interval, size=100):
     params = {
-        "symbol": symbol,
-        "interval": interval,
-        "outputsize": 5,
-        "timezone": "UTC",
-        "apikey": API_KEY,
+        "symbol": symbol, "interval": interval, "outputsize": size,
+        "timezone": "UTC", "apikey": API_KEY,
     }
     response = await client.get(TD_URL, params=params, timeout=25)
     response.raise_for_status()
     payload = response.json()
     if "values" not in payload:
-        raise RuntimeError(f"Twelve Data response: {payload.get('message', payload)}")
-    candles = payload["values"]
-    # API returns newest first; keep normalized floats and UTC timestamps.
-    return [
-        {
-            "datetime": parse_time(row["datetime"]),
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
-        }
-        for row in candles
-    ]
+        raise RuntimeError(f"Twelve Data: {payload.get('message', payload)}")
+    rows = list(reversed(payload["values"]))  # chronological order
+    return [{
+        "datetime": parse_time(r["datetime"]),
+        "open": float(r["open"]), "high": float(r["high"]),
+        "low": float(r["low"]), "close": float(r["close"]),
+    } for r in rows]
 
 
-async def scan_one(app, client, api_symbol, display_symbol, interval, tf_label, duration):
-    candles = await fetch_candles(client, api_symbol, interval)
-    if len(candles) < 3:
+async def scan(app, client, api_symbol, symbol, interval, tf, duration):
+    now = datetime.now(timezone.utc)
+    bars = await fetch(client, api_symbol, interval, 100)
+    bars = [b for b in bars if b["datetime"] + duration <= now]
+    if len(bars) < 3:
         return
 
-    now = datetime.now(timezone.utc)
-    newest = candles[0]
-    newest_is_live = newest["datetime"] + duration > now
+    # Latest fully closed candle is evaluated against its immediately prior range.
+    c2, c1 = bars[-1], bars[-2]
+    event_id = c2["datetime"].isoformat()
+    bear_sweep = c2["high"] > c1["high"] and c1["low"] <= c2["close"] <= c1["high"]
+    bull_sweep = c2["low"] < c1["low"] and c1["low"] <= c2["close"] <= c1["high"]
 
-    # If the newest bar is currently forming, it is compared to the prior completed bar.
-    if newest_is_live:
-        live, reference = candles[0], candles[1]
-        candle_id = live["datetime"].isoformat()
-        if live["high"] > reference["high"]:
-            key = (display_symbol, tf_label, candle_id, "HIGH")
-            if key not in sent_sweeps:
-                sent_sweeps.add(key)
-                await send_alert(
-                    app,
-                    "🔔 CRT POTENTIAL — HIGH SWEEP\n"
-                    f"Symbol: {display_symbol}\nTF: {tf_label}\n"
-                    f"Previous high: {fmt_price(reference['high'])}\n"
-                    f"Sweep high: {fmt_price(live['high'])}\n"
-                    f"Price returned/last close: {fmt_price(live['close'])}\n"
-                    "Wait for candle close back inside the prior range; not a trade signal."
-                )
-        if live["low"] < reference["low"]:
-            key = (display_symbol, tf_label, candle_id, "LOW")
-            if key not in sent_sweeps:
-                sent_sweeps.add(key)
-                await send_alert(
-                    app,
-                    "🔔 CRT POTENTIAL — LOW SWEEP\n"
-                    f"Symbol: {display_symbol}\nTF: {tf_label}\n"
-                    f"Previous low: {fmt_price(reference['low'])}\n"
-                    f"Sweep low: {fmt_price(live['low'])}\n"
-                    f"Price returned/last close: {fmt_price(live['close'])}\n"
-                    "Wait for candle close back inside the prior range; not a trade signal."
-                )
+    if not (bear_sweep or bull_sweep):
+        return
 
-        # Most recently completed candle is candles[1], compared with candles[2].
-        closed, prior = candles[1], candles[2]
-    else:
-        # Market/API may not expose a live bar while closed; newest is then completed.
-        closed, prior = candles[0], candles[1]
+    side = "BEARISH" if bear_sweep else "BULLISH"
+    await once(app, (symbol, tf, event_id, "C2", side), symbol, tf,
+               f"{'🔴' if bear_sweep else '🟢'} {side} CRT — C2 CONFIRMED",
+               "Sweep candle closed back inside the reference range.")
 
-    closed_id = closed["datetime"].isoformat()
-    # Confirm only if a completed candle swept and closed back inside the reference range.
-    bearish = closed["high"] > prior["high"] and closed["close"] < prior["high"]
-    bullish = closed["low"] < prior["low"] and closed["close"] > prior["low"]
+    # CISD 1: user's algo rule — after sweep, break of the sweep candle's opposite boundary.
+    # CISD 2: separate conventional-style approximation: completed 1m close through
+    # the preceding reference candle open. Trader definitions can differ.
+    ltf = await fetch(client, api_symbol, "1min", 100)
+    ltf = [b for b in ltf if b["datetime"] + timedelta(minutes=1) <= now and b["datetime"] > c2["datetime"]]
+    if not ltf:
+        return
 
-    if bearish:
-        key = (display_symbol, tf_label, closed_id, "BEAR")
-        if key not in sent_confirmations:
-            sent_confirmations.add(key)
-            await send_alert(
-                app,
-                "✅ CRT SWEEP CLOSE CONFIRMATION — BEARISH\n"
-                f"Symbol: {display_symbol}\nTF: {tf_label}\n"
-                f"Swept prior high: {fmt_price(prior['high'])}\n"
-                f"Candle close: {fmt_price(closed['close'])}\n"
-                f"Candle time (UTC): {closed['datetime'].strftime('%Y-%m-%d %H:%M')}\n"
-                "Confirmation is informational; verify your own CRT rules."
-            )
-    if bullish:
-        key = (display_symbol, tf_label, closed_id, "BULL")
-        if key not in sent_confirmations:
-            sent_confirmations.add(key)
-            await send_alert(
-                app,
-                "✅ CRT SWEEP CLOSE CONFIRMATION — BULLISH\n"
-                f"Symbol: {display_symbol}\nTF: {tf_label}\n"
-                f"Swept prior low: {fmt_price(prior['low'])}\n"
-                f"Candle close: {fmt_price(closed['close'])}\n"
-                f"Candle time (UTC): {closed['datetime'].strftime('%Y-%m-%d %H:%M')}\n"
-                "Confirmation is informational; verify your own CRT rules."
-            )
+    if bear_sweep:
+        if any(x["low"] < c2["low"] for x in ltf):
+            await once(app, (symbol, tf, event_id, "CISD1", "BEAR"), symbol, tf,
+                       "⚡ CISD 1 DONE", "Bearish confirmation: sweep candle low broken.")
+        if any(x["close"] < c1["open"] for x in ltf):
+            await once(app, (symbol, tf, event_id, "CISD2", "BEAR"), symbol, tf,
+                       "⚡ CISD 2 DONE", "Bearish close-through confirmation (approximation).")
+    if bull_sweep:
+        if any(x["high"] > c2["high"] for x in ltf):
+            await once(app, (symbol, tf, event_id, "CISD1", "BULL"), symbol, tf,
+                       "⚡ CISD 1 DONE", "Bullish confirmation: sweep candle high broken.")
+        if any(x["close"] > c1["open"] for x in ltf):
+            await once(app, (symbol, tf, event_id, "CISD2", "BULL"), symbol, tf,
+                       "⚡ CISD 2 DONE", "Bullish close-through confirmation (approximation).")
 
 
 async def scanner_loop(app):
-    log.info("CRT scanner loop started")
     async with httpx.AsyncClient() as client:
         while True:
-            try:
-                for api_symbol, display_symbol in SYMBOLS.items():
-                    for interval, (tf_label, duration) in INTERVALS.items():
-                        try:
-                            await scan_one(
-                                app, client, api_symbol, display_symbol,
-                                interval, tf_label, duration
-                            )
-                        except Exception as exc:
-                            log.warning("%s %s scan failed: %s", display_symbol, tf_label, exc)
-                        # Gentle pacing to avoid burst requests.
-                        await asyncio.sleep(1.2)
-            except Exception:
-                log.exception("Scanner iteration failed")
+            for api_symbol, symbol in SYMBOLS.items():
+                for interval, (tf, duration) in INTERVALS.items():
+                    try:
+                        await scan(app, client, api_symbol, symbol, interval, tf, duration)
+                    except Exception as exc:
+                        log.warning("%s %s scan failed: %s", symbol, tf, exc)
+                    await asyncio.sleep(1.2)
             await asyncio.sleep(SCAN_SECONDS)
 
 
@@ -188,12 +123,9 @@ scanner_task = None
 
 async def post_init(app):
     global scanner_task
-    await send_alert(
-        app,
-        "🟢 LEO CRT scanner online\n"
-        "Markets: XAUUSD, EURUSD, GBPUSD\n"
-        "Timeframes: 1H, 4H, Daily\n"
-        "Scan cycle: 20 minutes"
+    await app.bot.send_message(
+        chat_id=CHAT_ID,
+        text="🟢 LEO CRT SCANNER ONLINE\n\nMarkets: XAUUSD, EURUSD, GBPUSD\nTimeframes: 1H, 4H, Daily\nAlerts: C2 / CISD 1 / CISD 2\nPrice values hidden.",
     )
     scanner_task = asyncio.create_task(scanner_loop(app))
 
@@ -209,34 +141,21 @@ async def post_shutdown(app):
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "LEO CRT scanner is configured for XAUUSD, EURUSD and GBPUSD "
-        "(1H/4H/D). Alerts are sent to the configured chat."
-    )
+    await update.message.reply_text("LEO CRT scanner configured: XAUUSD, EURUSD, GBPUSD (1H/4H/D).")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Scanner configuration:\n"
-        "• XAUUSD / EURUSD / GBPUSD\n"
-        "• 1H / 4H / Daily\n"
-        "• 20-minute polling cycle\n"
-        "• Potential sweep + close-back-inside confirmation"
+        "LEO CRT Scanner\nMarkets: XAUUSD / EURUSD / GBPUSD\nTF: 1H / 4H / Daily\n"
+        "Polling: 20 minutes\nAlerts: C2 Confirmed, CISD 1 Done, CISD 2 Done\n"
+        "Numeric price values are hidden."
     )
 
 
 def main():
     if not TOKEN or not API_KEY:
-        raise RuntimeError(
-            "Missing TELEGRAM_BOT_TOKEN or TWELVE_DATA_API_KEY environment variable."
-        )
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TWELVE_DATA_API_KEY environment variable.")
+    app = (Application.builder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("status", status_command))
     app.run_polling(drop_pending_updates=True)
