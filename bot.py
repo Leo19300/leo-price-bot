@@ -145,10 +145,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "LEO CRT Scanner\nMarkets: XAUUSD / EURUSD / GBPUSD\nTF: 1H / 4H / Daily\n"
-        "Polling: 20 minutes\nAlerts: C2 Confirmed, CISD 1 Done, CISD 2 Done\n"
-        "Numeric price values are hidden."
+    message = (
+        "🦁 <b>𝐋𝐄𝐎 𝐂𝐑𝐓 𝐒𝐂𝐀𝐍𝐍𝐄𝐑</b>\n"
+        "<i>SMART MARKET SURVEILLANCE</i>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🟢 <b>SYSTEM STATUS</b>\n"
+        "   ├─ Scanner: <b>ACTIVE</b>\n"
+        "   ├─ Signal Engine: <b>RUNNING</b>\n"
+        "   └─ Market Feed: <b>CONNECTED</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "📡 <b>MARKETS UNDER WATCH</b>\n"
+        "   ◈ XAUUSD\n"
+        "   ◈ EURUSD\n"
+        "   ◈ GBPUSD\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>Precision over prediction.</i>\n"
+        "⚜️ <b>POWERED BY LEO</b>"
+    )
+    await update.message.reply_text(message, parse_mode="HTML")
     )
 
 
