@@ -10,7 +10,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 # LEO CRT SCANNER — multi-timeframe implementation
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "-1004383626747"))
+CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "-6608171895"))
 TD_URL = "https://api.twelvedata.com/time_series"
 SCAN_SECONDS = 5 * 60
 LOOKBACK = 120
