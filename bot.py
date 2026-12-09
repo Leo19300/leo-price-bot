@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -23,7 +24,6 @@ SYMBOLS = {"XAU/USD": "XAUUSD", "EUR/USD": "EURUSD", "GBP/USD": "GBPUSD"}
 PAIRS = [
     ("1h", "5min", "1H", "5M", timedelta(hours=1), timedelta(minutes=5)),
     ("4h", "15min", "4H", "15M", timedelta(hours=4), timedelta(minutes=15)),
-    ("1day", "1h", "D", "1H", timedelta(days=1), timedelta(hours=1)),
 ]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -32,6 +32,11 @@ log = logging.getLogger("leo-crt")
 # Per-process dedupe/state. Restart clears state; scanner rebuilds recent setups.
 sent = set()
 active_setups = {}
+# Twelve Data Basic commonly limits requests/minute. Serialize requests at ~7/min
+# and back off on HTTP 429 to avoid bursts from the multi-symbol scanner.
+MIN_REQUEST_GAP = float(os.getenv("TWELVE_DATA_MIN_GAP_SECONDS", "8.6"))
+_last_api_request = 0.0
+_api_lock = asyncio.Lock()
 
 
 def db_connect():
@@ -114,6 +119,7 @@ async def notify(app, key, symbol, tf, status):
 
 
 async def fetch(client, symbol, interval, size=LOOKBACK):
+    global _last_api_request
     params = {
         "symbol": symbol,
         "interval": interval,
@@ -121,9 +127,24 @@ async def fetch(client, symbol, interval, size=LOOKBACK):
         "timezone": "UTC",
         "apikey": API_KEY,
     }
-    response = await client.get(TD_URL, params=params, timeout=30)
-    response.raise_for_status()
-    payload = response.json()
+    # One global pacing gate across every symbol/timeframe request.
+    async with _api_lock:
+        wait = MIN_REQUEST_GAP - (time.monotonic() - _last_api_request)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        response = None
+        for attempt in range(4):
+            _last_api_request = time.monotonic()
+            response = await client.get(TD_URL, params=params, timeout=30)
+            if response.status_code != 429:
+                response.raise_for_status()
+                break
+            pause = min(60 * (2 ** attempt), 480)
+            log.warning("Twelve Data 429 for %s %s; backing off %ss", symbol, interval, pause)
+            await asyncio.sleep(pause)
+        if response is None or response.status_code == 429:
+            raise RuntimeError("Twelve Data rate limit persists after retries; scan deferred")
+        payload = response.json()
     if "values" not in payload:
         raise RuntimeError(f"Twelve Data response: {payload.get('message', payload)}")
     rows = list(reversed(payload["values"]))
@@ -327,14 +348,23 @@ def is_owner(update: Update):
 
 
 def panel_markup():
-    rows = []
     groups = registered_groups()
-    for chat_id, title, enabled in groups:
-        mark = "🟢 ON" if enabled else "⚪ OFF"
-        rows.append([InlineKeyboardButton(f"{mark} · {title[:35]}", callback_data=f"toggle:{chat_id}")])
-        rows.append([InlineKeyboardButton(f"🗑 Remove · {title[:28]}", callback_data=f"remove:{chat_id}")])
-    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="refresh")])
+    rows = []
+    for index, (chat_id, title, enabled) in enumerate(groups, 1):
+        state = "🟢" if enabled else "⚪"
+        rows.append([InlineKeyboardButton(f"{index:02d}  {state}  {title[:32]}", callback_data=f"group:{chat_id}")])
+    rows.append([InlineKeyboardButton("➕ How to add a group", callback_data="howto")])
+    rows.append([InlineKeyboardButton("🔄 Refresh list", callback_data="refresh")])
     return InlineKeyboardMarkup(rows)
+
+
+def group_detail_markup(chat_id, title, enabled):
+    state = "🟢 ALERTS ON" if enabled else "⚪ ALERTS OFF"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(state + " · Tap to toggle", callback_data=f"toggle:{chat_id}")],
+        [InlineKeyboardButton("🗑 Remove group", callback_data=f"remove:{chat_id}")],
+        [InlineKeyboardButton("⬅️ Back to groups", callback_data="refresh")],
+    ])
 
 
 async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -342,11 +372,16 @@ async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Admin panel is private and owner-only.")
         return
     groups = registered_groups()
-    intro = ("LEO CRT GROUP CONTROL PANEL\n\n"
-             "Groups are discovered by sending /register in each group (as a group admin).\n"
-             "Then turn alert delivery ON/OFF below.\n\n"
-             f"Registered groups: {len(groups)}\n"
-             "Private alerts to you remain ON permanently.")
+    intro = (
+        "✨ LEO CRT · CONTROL CENTER\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📨 Private alerts: ALWAYS ON\n"
+        "👥 Group alerts: individually controlled\n"
+        "📊 CRT: 1H → 5M  |  4H → 15M\n\n"
+        f"📁 Registered groups: {len(groups)}\n"
+        "Tap a group below to open its ON/OFF controls.\n"
+        "To add: invite bot to group and send /register there."
+    )
     await update.effective_message.reply_text(intro, reply_markup=panel_markup())
 
 
@@ -378,23 +413,60 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
         return
-    if not is_owner(update):
+    if not is_owner(update) or update.effective_chat.type != "private":
         await query.answer("Owner only", show_alert=True)
         return
     await query.answer()
     data = query.data or ""
+    if data == "howto":
+        await query.edit_message_text(
+            "➕ ADD A GROUP\n\n1) Add this bot to your Telegram group.\n"
+            "2) In that group send /register (you must be a group admin).\n"
+            "3) Return here and tap Refresh list.\n"
+            "4) Tap the group name, then switch alerts ON.\n\n"
+            "Your private alerts remain enabled.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to groups", callback_data="refresh")]])
+        )
+        return
+    if data.startswith("group:"):
+        chat_id = int(data.split(":", 1)[1])
+        row = next((r for r in registered_groups() if r[0] == chat_id), None)
+        if row:
+            await query.edit_message_text(
+                f"🎛 GROUP SETTINGS\n━━━━━━━━━━━━━━━━━━\n{row[1]}\nChat ID: {row[0]}\n\nChoose alert delivery:",
+                reply_markup=group_detail_markup(row[0], row[1], bool(row[2]))
+            )
+        else:
+            await query.edit_message_text("Group is no longer registered.", reply_markup=panel_markup())
+        return
     if data.startswith("toggle:"):
         chat_id = int(data.split(":", 1)[1])
         rows = {row[0]: row for row in registered_groups()}
         if chat_id in rows:
             set_group_enabled(chat_id, not bool(rows[chat_id][2]))
-    elif data.startswith("remove:"):
+            row = next((r for r in registered_groups() if r[0] == chat_id), None)
+            if row:
+                await query.edit_message_text(
+                    f"🎛 GROUP SETTINGS\n━━━━━━━━━━━━━━━━━━\n{row[1]}\nChat ID: {row[0]}\n\nChoose alert delivery:",
+                    reply_markup=group_detail_markup(row[0], row[1], bool(row[2]))
+                )
+        return
+    if data.startswith("remove:"):
         chat_id = int(data.split(":", 1)[1])
         delete_group(chat_id)
-    try:
-        await query.edit_message_reply_markup(reply_markup=panel_markup())
-    except Exception:
-        await query.message.reply_text("Updated group list:", reply_markup=panel_markup())
+    # refresh/back
+    groups = registered_groups()
+    intro = (
+        "✨ LEO CRT · CONTROL CENTER\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📨 Private alerts: ALWAYS ON\n"
+        "👥 Group alerts: individually controlled\n"
+        "📊 CRT: 1H → 5M  |  4H → 15M\n\n"
+        f"📁 Registered groups: {len(groups)}\n"
+        "Tap a group below to open its ON/OFF controls.\n"
+        "To add: invite bot to group and send /register there."
+    )
+    await query.edit_message_text(intro, reply_markup=panel_markup())
 
 
 async def post_init(app):
@@ -405,7 +477,7 @@ async def post_init(app):
         text=(
             "🟢 LEO CRT SCANNER ONLINE\n\n"
             "Markets: XAUUSD, EURUSD, GBPUSD\n"
-            "CRT/Confirmation: 1H→5M | 4H→15M | D→1H\n"
+            "CRT/Confirmation: 1H→5M | 4H→15M\n"
             "Private alerts: ON. Group delivery is controlled by /panel."
         ),
     )
@@ -432,7 +504,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "LEO CRT SCANNER\nMarkets: XAUUSD / EURUSD / GBPUSD\n"
-        "Mapping: 1H→5M | 4H→15M | D→1H\nPolling: 5 minutes"
+        "Mapping: 1H→5M | 4H→15M\nPolling: 5 minutes"
     )
 
 
