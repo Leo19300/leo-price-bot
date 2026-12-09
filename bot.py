@@ -1,16 +1,19 @@
 import asyncio
 import logging
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
 # LEO CRT SCANNER — multi-timeframe implementation
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "-6608171895"))
+ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6608171895"))
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", str(ADMIN_USER_ID)))
+DB_PATH = os.getenv("LEO_DB_PATH", "leo_groups.sqlite3")
 TD_URL = "https://api.twelvedata.com/time_series"
 SCAN_SECONDS = 5 * 60
 LOOKBACK = 120
@@ -29,6 +32,35 @@ log = logging.getLogger("leo-crt")
 # Per-process dedupe/state. Restart clears state; scanner rebuilds recent setups.
 sent = set()
 active_setups = {}
+
+
+def db_connect():
+    return sqlite3.connect(DB_PATH)
+
+
+def init_db():
+    with db_connect() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS groups (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+
+
+def registered_groups():
+    with db_connect() as db:
+        return db.execute("SELECT chat_id, title, enabled FROM groups ORDER BY title COLLATE NOCASE").fetchall()
+
+
+def store_group(chat_id, title):
+    with db_connect() as db:
+        db.execute("INSERT INTO groups(chat_id,title,enabled) VALUES(?,?,0) ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title", (chat_id, title))
+
+
+def set_group_enabled(chat_id, enabled):
+    with db_connect() as db:
+        db.execute("UPDATE groups SET enabled=? WHERE chat_id=?", (1 if enabled else 0, chat_id))
+
+
+def delete_group(chat_id):
+    with db_connect() as db:
+        db.execute("DELETE FROM groups WHERE chat_id=?", (chat_id,))
 
 
 def parse_time(value):
@@ -66,7 +98,19 @@ async def notify(app, key, symbol, tf, status):
         f"Timeframe: {tf}\n"
         f"Status: {status}"
     )
-    await app.bot.send_message(chat_id=CHAT_ID, text=text)
+    # Owner's private chat always receives every scanner alert.
+    try:
+        await app.bot.send_message(chat_id=ADMIN_CHAT_ID, text=text)
+    except Exception as exc:
+        log.warning("Private admin alert failed: %s", exc)
+    # Only groups explicitly enabled from the private admin panel receive alerts.
+    for chat_id, title, enabled in registered_groups():
+        if not enabled:
+            continue
+        try:
+            await app.bot.send_message(chat_id=chat_id, text=text)
+        except Exception as exc:
+            log.warning("Group delivery failed (%s / %s): %s", title, chat_id, exc)
 
 
 async def fetch(client, symbol, interval, size=LOOKBACK):
@@ -278,14 +322,91 @@ async def scanner_loop(app):
 scanner_task = None
 
 
+def is_owner(update: Update):
+    return bool(update.effective_user and update.effective_user.id == ADMIN_USER_ID)
+
+
+def panel_markup():
+    rows = []
+    groups = registered_groups()
+    for chat_id, title, enabled in groups:
+        mark = "🟢 ON" if enabled else "⚪ OFF"
+        rows.append([InlineKeyboardButton(f"{mark} · {title[:35]}", callback_data=f"toggle:{chat_id}")])
+        rows.append([InlineKeyboardButton(f"🗑 Remove · {title[:28]}", callback_data=f"remove:{chat_id}")])
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="refresh")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or update.effective_chat.type != "private":
+        await update.effective_message.reply_text("Admin panel is private and owner-only.")
+        return
+    groups = registered_groups()
+    intro = ("LEO CRT GROUP CONTROL PANEL\n\n"
+             "Groups are discovered by sending /register in each group (as a group admin).\n"
+             "Then turn alert delivery ON/OFF below.\n\n"
+             f"Registered groups: {len(groups)}\n"
+             "Private alerts to you remain ON permanently.")
+    await update.effective_message.reply_text(intro, reply_markup=panel_markup())
+
+
+async def register_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or chat.type not in ("group", "supergroup"):
+        await update.effective_message.reply_text("Use /register inside the Telegram group you want to add.")
+        return
+    try:
+        member = await context.bot.get_chat_member(chat.id, user.id)
+        if member.status not in ("administrator", "creator"):
+            await update.effective_message.reply_text("Only a group admin can register this group.")
+            return
+    except Exception as exc:
+        await update.effective_message.reply_text(f"Could not verify group admin: {exc}")
+        return
+    store_group(chat.id, chat.title or str(chat.id))
+    await update.effective_message.reply_text(
+        "Group registered with LEO CRT Scanner. It is OFF by default. Owner can enable it from private /panel."
+    )
+    try:
+        await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=f"Group discovered: {chat.title} ({chat.id}). Open /panel to enable alerts.")
+    except Exception:
+        pass
+
+
+async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    if not is_owner(update):
+        await query.answer("Owner only", show_alert=True)
+        return
+    await query.answer()
+    data = query.data or ""
+    if data.startswith("toggle:"):
+        chat_id = int(data.split(":", 1)[1])
+        rows = {row[0]: row for row in registered_groups()}
+        if chat_id in rows:
+            set_group_enabled(chat_id, not bool(rows[chat_id][2]))
+    elif data.startswith("remove:"):
+        chat_id = int(data.split(":", 1)[1])
+        delete_group(chat_id)
+    try:
+        await query.edit_message_reply_markup(reply_markup=panel_markup())
+    except Exception:
+        await query.message.reply_text("Updated group list:", reply_markup=panel_markup())
+
+
 async def post_init(app):
     global scanner_task
+    init_db()
     await app.bot.send_message(
-        chat_id=CHAT_ID,
+        chat_id=ADMIN_CHAT_ID,
         text=(
             "🟢 LEO CRT SCANNER ONLINE\n\n"
             "Markets: XAUUSD, EURUSD, GBPUSD\n"
-            "CRT/Confirmation: 1H→5M | 4H→15M | D→1H"
+            "CRT/Confirmation: 1H→5M | 4H→15M | D→1H\n"
+            "Private alerts: ON. Group delivery is controlled by /panel."
         ),
     )
     scanner_task = asyncio.create_task(scanner_loop(app))
@@ -302,9 +423,10 @@ async def post_shutdown(app):
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "LEO CRT Scanner active: XAUUSD / EURUSD / GBPUSD; 1H→5M, 4H→15M, D→1H."
-    )
+    if is_owner(update) and update.effective_chat.type == "private":
+        await update.effective_message.reply_text("LEO CRT Scanner ready. Use /panel to manage registered groups.")
+    else:
+        await update.effective_message.reply_text("LEO CRT Scanner is active. Group admins can use /register to register this group.")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -326,6 +448,9 @@ def main():
     )
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("panel", panel_command))
+    app.add_handler(CommandHandler("register", register_group))
+    app.add_handler(CallbackQueryHandler(panel_callback))
     app.run_polling(drop_pending_updates=True)
 
 
