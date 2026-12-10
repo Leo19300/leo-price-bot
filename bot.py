@@ -46,6 +46,40 @@ def db_connect():
 def init_db():
     with db_connect() as db:
         db.execute("CREATE TABLE IF NOT EXISTS groups (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        db.execute("CREATE TABLE IF NOT EXISTS alert_messages (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, sent_at REAL NOT NULL, PRIMARY KEY(chat_id,message_id))")
+        db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('auto_delete_seconds','3600')")
+
+
+def get_auto_delete_seconds():
+    with db_connect() as db:
+        row = db.execute("SELECT value FROM settings WHERE key='auto_delete_seconds'").fetchone()
+    return int(row[0]) if row else 3600
+
+
+def set_auto_delete_seconds(seconds):
+    with db_connect() as db:
+        db.execute("INSERT INTO settings(key,value) VALUES('auto_delete_seconds',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(int(seconds)),))
+
+
+def track_alert(chat_id, message_id):
+    with db_connect() as db:
+        db.execute("INSERT OR IGNORE INTO alert_messages(chat_id,message_id,sent_at) VALUES(?,?,?)", (int(chat_id), int(message_id), time.time()))
+
+
+def tracked_alerts():
+    with db_connect() as db:
+        return db.execute("SELECT chat_id,message_id,sent_at FROM alert_messages ORDER BY sent_at").fetchall()
+
+
+def forget_alert(chat_id, message_id):
+    with db_connect() as db:
+        db.execute("DELETE FROM alert_messages WHERE chat_id=? AND message_id=?", (int(chat_id), int(message_id)))
+
+
+def forget_all_alerts():
+    with db_connect() as db:
+        db.execute("DELETE FROM alert_messages")
 
 
 def registered_groups():
@@ -93,29 +127,40 @@ def inside_close(c, ref):
     return ref["low"] < c["close"] < ref["high"]
 
 
-async def notify(app, key, symbol, tf, status):
+async def notify(app, key, symbol, tf, status, setup=None, live_price=None):
     if key in sent:
         return
     sent.add(key)
+    details = []
+    decimals = 2 if symbol == "XAUUSD" else 5
+    fmt = lambda value: f"{value:.{decimals}f}"
+    if setup and setup.get("side") in ("BEAR", "BULL"):
+        side = setup["side"]
+        c1, c2 = setup["c1"], setup["c2"]
+        sweep_value = c2["high"] if side == "BEAR" else c2["low"]
+        details.extend([
+            f"CRT Bias: {'BEARISH 🔴' if side == 'BEAR' else 'BULLISH 🟢'}",
+            f"C1 High: {fmt(c1['high'])}",
+            f"C1 Low: {fmt(c1['low'])}",
+            f"C2 Sweep {'High' if side == 'BEAR' else 'Low'}: {fmt(sweep_value)}",
+        ])
+    if live_price is not None:
+        details.append(f"Latest closed confirmation candle: {fmt(live_price)}")
     text = (
         "🔔 LEO CRT SCANNER\n\n"
         f"Symbol: {symbol}\n"
         f"Timeframe: {tf}\n"
         f"Status: {status}"
+        + ("\n" + "\n".join(details) if details else "")
     )
-    # Owner's private chat always receives every scanner alert.
-    try:
-        await app.bot.send_message(chat_id=ADMIN_CHAT_ID, text=text)
-    except Exception as exc:
-        log.warning("Private admin alert failed: %s", exc)
-    # Only groups explicitly enabled from the private admin panel receive alerts.
-    for chat_id, title, enabled in registered_groups():
-        if not enabled:
-            continue
+    # Owner private alerts always stay enabled; group delivery is opt-in per group.
+    targets = [ADMIN_CHAT_ID] + [chat_id for chat_id, title, enabled in registered_groups() if enabled]
+    for chat_id in dict.fromkeys(targets):
         try:
-            await app.bot.send_message(chat_id=chat_id, text=text)
+            msg = await app.bot.send_message(chat_id=chat_id, text=text)
+            track_alert(chat_id, msg.message_id)
         except Exception as exc:
-            log.warning("Group delivery failed (%s / %s): %s", title, chat_id, exc)
+            log.warning("Alert delivery failed (%s): %s", chat_id, exc)
 
 
 async def fetch(client, symbol, interval, size=LOOKBACK):
@@ -296,7 +341,7 @@ async def scan_pair(app, client, api_symbol, display_symbol, htf_interval, ltf_i
     if detected and detected["c2"]["datetime"] == htf[-1]["datetime"]:
         side = detected["side"]
         if side == "INVALID":
-            await notify(app, (*keybase, "INVALID"), display_symbol, htf_label, "INVALID SETUP")
+            await notify(app, (*keybase, "INVALID"), display_symbol, htf_label, "INVALID SETUP", {"side": "BEAR" if detected["c2"]["close"] > detected["c1"]["high"] else "BULL", "c1": detected["c1"], "c2": detected["c2"]}, ltf[-1]["close"])
             return
         if setup is None:
             setup = {
@@ -309,16 +354,16 @@ async def scan_pair(app, client, api_symbol, display_symbol, htf_interval, ltf_i
                 "forming_sent": True,
             }
             active_setups[setup_key] = setup
-            await notify(app, (*keybase, "FORMING"), display_symbol, htf_label, "FORMING")
+            await notify(app, (*keybase, "FORMING"), display_symbol, htf_label, "CRT FORMING", setup, ltf[-1]["close"])
 
     if not setup:
         return
     process_ltf_setup(setup, ltf)
 
     if setup.get("cisd1_done"):
-        await notify(app, (*keybase, "CISD1"), display_symbol, htf_label, "CISD 1 DONE")
+        await notify(app, (*keybase, "CISD1"), display_symbol, htf_label, "CISD 1 DONE", setup, ltf[-1]["close"])
     if setup.get("cisd2_done"):
-        await notify(app, (*keybase, "CISD2"), display_symbol, htf_label, "CISD 2 DONE")
+        await notify(app, (*keybase, "CISD2"), display_symbol, htf_label, "CISD 2 DONE", setup, ltf[-1]["close"])
 
 
 async def scanner_loop(app):
@@ -341,10 +386,46 @@ async def scanner_loop(app):
 
 
 scanner_task = None
+auto_delete_task = None
 
 
 def is_owner(update: Update):
     return bool(update.effective_user and update.effective_user.id == ADMIN_USER_ID)
+
+
+
+async def clear_tracked_alerts(bot):
+    rows = tracked_alerts()
+    deleted = 0
+    for chat_id, message_id, sent_at in rows:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            deleted += 1
+        except Exception as exc:
+            # Telegram cannot delete some messages (e.g. older than 48h or insufficient rights).
+            log.info("Could not delete tracked alert %s/%s: %s", chat_id, message_id, exc)
+        finally:
+            forget_alert(chat_id, message_id)
+    return deleted, len(rows)
+
+
+async def auto_delete_loop(app):
+    while True:
+        try:
+            seconds = get_auto_delete_seconds()
+            if seconds > 0:
+                cutoff = time.time() - seconds
+                due = [r for r in tracked_alerts() if r[2] <= cutoff]
+                for chat_id, message_id, sent_at in due:
+                    try:
+                        await app.bot.delete_message(chat_id=chat_id, message_id=message_id)
+                    except Exception as exc:
+                        log.info("Auto-delete skipped %s/%s: %s", chat_id, message_id, exc)
+                    finally:
+                        forget_alert(chat_id, message_id)
+        except Exception:
+            log.exception("Auto-delete worker error")
+        await asyncio.sleep(60)
 
 
 def panel_markup():
@@ -354,6 +435,10 @@ def panel_markup():
         state = "🟢" if enabled else "⚪"
         rows.append([InlineKeyboardButton(f"{index:02d}  {state}  {title[:32]}", callback_data=f"group:{chat_id}")])
     rows.append([InlineKeyboardButton("➕ How to add a group", callback_data="howto")])
+    auto = get_auto_delete_seconds()
+    auto_label = "⏳ Auto-delete: 1 hour" if auto == 3600 else "⏳ Auto-delete: OFF"
+    rows.append([InlineKeyboardButton(auto_label + " · Toggle", callback_data="autodelete")])
+    rows.append([InlineKeyboardButton("🧹 Clear tracked bot alerts", callback_data="clearalerts")])
     rows.append([InlineKeyboardButton("🔄 Refresh list", callback_data="refresh")])
     return InlineKeyboardMarkup(rows)
 
@@ -380,6 +465,7 @@ async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📊 CRT: 1H → 5M  |  4H → 15M\n\n"
         f"📁 Registered groups: {len(groups)}\n"
         "Tap a group below to open its ON/OFF controls.\n"
+        "Auto-delete: 1 hour by default. /clear deletes tracked scanner alerts.\n"
         "To add: invite bot to group and send /register there."
     )
     await update.effective_message.reply_text(intro, reply_markup=panel_markup())
@@ -418,6 +504,27 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
     data = query.data or ""
+    if data == "autodelete":
+        set_auto_delete_seconds(0 if get_auto_delete_seconds() == 3600 else 3600)
+        groups = registered_groups()
+        intro = ("✨ LEO CRT · CONTROL CENTER\n━━━━━━━━━━━━━━━━━━\n"
+                 "📨 Private alerts: ALWAYS ON\n👥 Group alerts: individually controlled\n"
+                 "📊 CRT: 1H → 5M  |  4H → 15M\n\n"
+                 f"📁 Registered groups: {len(groups)}\n"
+                 "Auto-delete setting updated.\nTap a group below to manage it.")
+        await query.edit_message_text(intro, reply_markup=panel_markup())
+        return
+    if data == "clearalerts":
+        deleted, attempted = await clear_tracked_alerts(context.bot)
+        await query.answer(f"Deleted {deleted}/{attempted} tracked alerts", show_alert=True)
+        groups = registered_groups()
+        intro = ("✨ LEO CRT · CONTROL CENTER\n━━━━━━━━━━━━━━━━━━\n"
+                 "📨 Private alerts: ALWAYS ON\n👥 Group alerts: individually controlled\n"
+                 "📊 CRT: 1H → 5M  |  4H → 15M\n\n"
+                 f"📁 Registered groups: {len(groups)}\n"
+                 f"🧹 Cleared {deleted} tracked alerts.")
+        await query.edit_message_text(intro, reply_markup=panel_markup())
+        return
     if data == "howto":
         await query.edit_message_text(
             "➕ ADD A GROUP\n\n1) Add this bot to your Telegram group.\n"
@@ -464,13 +571,14 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📊 CRT: 1H → 5M  |  4H → 15M\n\n"
         f"📁 Registered groups: {len(groups)}\n"
         "Tap a group below to open its ON/OFF controls.\n"
+        "Auto-delete: 1 hour by default. /clear deletes tracked scanner alerts.\n"
         "To add: invite bot to group and send /register there."
     )
     await query.edit_message_text(intro, reply_markup=panel_markup())
 
 
 async def post_init(app):
-    global scanner_task
+    global scanner_task, auto_delete_task
     init_db()
     await app.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
@@ -482,10 +590,17 @@ async def post_init(app):
         ),
     )
     scanner_task = asyncio.create_task(scanner_loop(app))
+    auto_delete_task = asyncio.create_task(auto_delete_loop(app))
 
 
 async def post_shutdown(app):
-    global scanner_task
+    global scanner_task, auto_delete_task
+    if auto_delete_task:
+        auto_delete_task.cancel()
+        try:
+            await auto_delete_task
+        except asyncio.CancelledError:
+            pass
     if scanner_task:
         scanner_task.cancel()
         try:
@@ -500,6 +615,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.effective_message.reply_text("LEO CRT Scanner is active. Group admins can use /register to register this group.")
 
+
+
+async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or update.effective_chat.type != "private":
+        await update.effective_message.reply_text("Owner-only command. Use /clear in your private bot chat.")
+        return
+    deleted, attempted = await clear_tracked_alerts(context.bot)
+    await update.effective_message.reply_text(f"🧹 Cleared {deleted} of {attempted} tracked scanner alerts.")
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -521,6 +644,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("panel", panel_command))
+    app.add_handler(CommandHandler("clear", clear_command))
     app.add_handler(CommandHandler("register", register_group))
     app.add_handler(CallbackQueryHandler(panel_callback))
     app.run_polling(drop_pending_updates=True)
